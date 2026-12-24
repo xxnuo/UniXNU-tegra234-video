@@ -1,0 +1,12 @@
+build/
+build-macos/
+*.o
+*.a
+*.dylib
+*.bundle/
+orin-vdec-cli
+orin-vt-test
+test_host1x_nvdec
+.tmp/
+.DS_Store
+__pycache__/

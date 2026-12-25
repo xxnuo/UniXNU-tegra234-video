@@ -18,11 +18,15 @@ CORE_SRCS = [
     "src/core/TegraNvdecHw.cpp",
     "src/core/TegraNvencHw.cpp",
     "src/core/NvdecClc7b0.cpp",
+    "src/core/NvdecH264Core.cpp",
+    "src/core/NvdecHevcCore.cpp",
 ]
 KEXT_SRCS = [
     "src/kext/OrinHost1x.cpp",
     "src/kext/OrinNvdec.cpp",
     "src/kext/OrinNvenc.cpp",
+    "src/kext/OrinVtParavirt.cpp",
+    "src/kext/OrinVtHost.cpp",
     "src/kext/OrinVideoBoot.cpp",
 ]
 

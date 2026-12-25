@@ -38,11 +38,13 @@ extern "C" {
 #define TEGRA234_VIC_SIZE               0x00040000ULL
 #define TEGRA234_MC_CARVEOUT_NVDEC_REG  0x02c10c0cULL
 
-/* Tegra234 SMMU stream IDs (live Phase 0 snapshot) */
+/* Tegra234 SMMU stream IDs (live Phase 0 snapshot + tegra234-mc.h) */
+#define TEGRA234_SID_INVALID            0x00u
+#define TEGRA234_SID_NVENC              0x24u
 #define TEGRA234_SID_HOST1X             0x27u
 #define TEGRA234_SID_NVDEC              0x29u
 #define TEGRA234_SID_VIC                0x34u
-#define TEGRA234_SID_NVENC              0x24u
+#define TEGRA234_SID_PASSTHROUGH        0x7fu
 
 /* Tegra234 Host1x class IDs */
 #define TEGRA234_HOST1X_CLASS_HOST1X    0x01u

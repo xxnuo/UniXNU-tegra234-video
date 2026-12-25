@@ -68,11 +68,14 @@ extern "C" {
 #define HOST1X08_HV_VIC_CH_SID_BASE           0x17b8u
 #define HOST1X08_HV_VIC_MMIO_SID_BASE         0x1688u
 
-/* Host1x UCLASS offsets */
+/* Host1x UCLASS offsets & syncpt conditions */
 #define HOST1X08_UCLASS_INCR_SYNCPT           0x00u
 #define HOST1X08_UCLASS_WAIT_SYNCPT           0x08u
 #define HOST1X08_UCLASS_LOAD_SYNCPT_PAYLOAD32 0x4eu
 #define HOST1X08_UCLASS_WAIT_SYNCPT_32        0x50u
+#define HOST1X_SYNCPT_COND_IMMEDIATE          0u
+#define HOST1X_SYNCPT_COND_OP_DONE            1u
+#define HOST1X_SYNCPT_COND_RD_DONE            4u
 
 /* Falcon UCLASS method forwarding (from nv-oot/nvdec.c) */
 #define TEGRA_THI_METHOD_OFFSET               0x10u /* word offset = 0x40 >> 2 */
@@ -181,6 +184,16 @@ int  tegra_host1x_pb_push_wait_syncpt(struct TegraHost1xPushbuf *pb,
 int  tegra_host1x_pb_push_incr_syncpt(struct TegraHost1xPushbuf *pb,
                                       uint32_t cond,
                                       uint32_t syncpt_id);
+int  tegra_host1x_pb_push_job(struct TegraHost1xPushbuf *pb,
+                              uint32_t class_id,
+                              uint32_t stream_id,
+                              uint32_t sid_reg_byte_offset,
+                              uint32_t syncpt_id,
+                              uint32_t syncpt_base,
+                              uint64_t gather_iova,
+                              uint32_t num_words,
+                              uint32_t syncpt_incrs,
+                              uint32_t *out_fence);
 
 void tegra_host1x_cdma_start(const struct TegraMmioOps *ch_mmio,
                              struct TegraHost1xPushbuf *pb);

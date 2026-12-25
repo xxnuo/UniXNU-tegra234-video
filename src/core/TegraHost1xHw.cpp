@@ -117,6 +117,65 @@ int tegra_host1x_pb_push_incr_syncpt(struct TegraHost1xPushbuf *pb,
     return tegra_host1x_pb_push(pb, host1x_op_imm_incr_syncpt(cond, syncpt_id));
 }
 
+int tegra_host1x_pb_push_job(struct TegraHost1xPushbuf *pb,
+                             uint32_t class_id,
+                             uint32_t stream_id,
+                             uint32_t sid_reg_byte_offset,
+                             uint32_t syncpt_id,
+                             uint32_t syncpt_base,
+                             uint64_t gather_iova,
+                             uint32_t num_words,
+                             uint32_t syncpt_incrs,
+                             uint32_t *out_fence) {
+    /* Full host1x08 job requires 28 words (112 bytes) max; pad with NOPs and
+     * wrap before pushing so no multi-word opcode splits across RESTART(0). */
+    const uint32_t kJobMaxBytes = 112u;
+    if (!pb || !pb->words || pb->capacity_bytes < kJobMaxBytes ||
+        gather_iova == 0ULL || (gather_iova & 3u) != 0u || num_words == 0u) {
+        return -1;
+    }
+    if (pb->pos_bytes + kJobMaxBytes > pb->capacity_bytes) {
+        while (pb->pos_bytes < pb->capacity_bytes) {
+            pb->words[pb->pos_bytes / 4u] = host1x_op_nop();
+            pb->pos_bytes += 4u;
+        }
+        pb->pos_bytes = 0u;
+    }
+
+    /* Exact Tegra234 host1x08 sequence from drivers/gpu/host1x/hw/channel_hw.c:236-276 */
+    /* 1. Acquire MLOCK and enter class with invalid SID 0 */
+    if (tegra_host1x_pb_push_wide(pb,
+            host1x_op_acquire_mlock(class_id),
+            host1x_op_setclass(class_id, 0u, 0u),
+            host1x_op_setpayload(0u),
+            host1x_op_setstreamid(sid_reg_byte_offset / 4u)) != 0) return -1;
+
+    /* 2. Ensure engine idle (RD_DONE = 4) before switching SID */
+    uint32_t f1 = syncpt_base + 1u;
+    if (tegra_host1x_pb_push(pb, host1x_op_nonincr(HOST1X08_UCLASS_INCR_SYNCPT, 1u)) != 0) return -1;
+    if (tegra_host1x_pb_push(pb, host1x_op_incr_syncpt_val(HOST1X_SYNCPT_COND_RD_DONE, syncpt_id)) != 0) return -1;
+    if (tegra_host1x_pb_push_wait_syncpt(pb, syncpt_id, f1) != 0) return -1;
+
+    /* 3. Switch to real stream ID and submit gather */
+    if (tegra_host1x_pb_push_setclass_sid(pb, class_id, stream_id, sid_reg_byte_offset) != 0) return -1;
+    uint32_t work_fence = f1 + (syncpt_incrs ? syncpt_incrs : 1u);
+    if (tegra_host1x_pb_push_gather(pb, gather_iova, num_words) != 0) return -1;
+
+    /* 4. Ensure engine RD_DONE (COND = 4, NOT OP_DONE = 1 which deadlocks because
+     *    gather's EXECUTE already consumed OP_DONE; matches channel_hw.c:270) */
+    uint32_t f2 = work_fence + 1u;
+    if (tegra_host1x_pb_push(pb, host1x_op_nonincr(HOST1X08_UCLASS_INCR_SYNCPT, 1u)) != 0) return -1;
+    if (tegra_host1x_pb_push(pb, host1x_op_incr_syncpt_val(HOST1X_SYNCPT_COND_RD_DONE, syncpt_id)) != 0) return -1;
+    if (tegra_host1x_pb_push_wait_syncpt(pb, syncpt_id, f2) != 0) return -1;
+    if (tegra_host1x_pb_push_wide(pb, host1x_op_nop(), host1x_op_release_mlock(class_id),
+                                  host1x_op_nop(), host1x_op_nop()) != 0) return -1;
+
+    if (out_fence) {
+        *out_fence = f2;
+    }
+    return 0;
+}
+
 void tegra_host1x_cdma_start(const struct TegraMmioOps *ch_mmio,
                              struct TegraHost1xPushbuf *pb) {
     if (!ch_mmio || !pb) {

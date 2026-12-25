@@ -17,6 +17,7 @@ extern "C" {
 bool orinHost1xCreateAndStart(IOService *provider);
 bool orinNvdecCreateAndStart(IOService *provider);
 bool orinNvencCreateAndStart(IOService *provider);
+int  orin_vt_paravirt_attach(void);
 
 static volatile int gOrinVideoStarted = 0;
 
@@ -37,8 +38,12 @@ void orin_video_boot_start(void) {
     const bool h1x = orinHost1xCreateAndStart(platform);
     const bool dec = orinNvdecCreateAndStart(platform);
     const bool enc = orinNvencCreateAndStart(platform);
-    IOLog("OrinVideo: boot_start done host1x=%u nvdec=%u nvenc=%u\n",
-          h1x ? 1u : 0u, dec ? 1u : 0u, enc ? 1u : 0u);
+    int vtpv = -1;
+    if (h1x && dec) {
+        vtpv = orin_vt_paravirt_attach();
+    }
+    IOLog("OrinVideo: boot_start done host1x=%u nvdec=%u nvenc=%u vtpv=%d\n",
+          h1x ? 1u : 0u, dec ? 1u : 0u, enc ? 1u : 0u, vtpv);
 }
 }
 

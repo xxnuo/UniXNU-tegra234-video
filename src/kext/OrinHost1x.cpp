@@ -3,8 +3,8 @@
  *
  * Brings up:
  *   1. BPMP clock enable/rate for host1x (clk 0x2e, 204 MHz nominal / 408 MHz max)
- *   2. SMMU-500 smmu0@0x08000000 stream 0x27 inspect/opt-in bypass
- *   3. Physically contiguous CDMA pushbuffer + real DMAPUT submission + syncpt polling
+ *   2. Dual-instance SMMU-500 smmu_niso1 (0x08000000 + 0x07000000) stream 0x27 inspect/bypass
+ *   3. Physically contiguous CDMA pushbuffer + SID 0x7f passthrough + RD_DONE syncpt submission
  *
  * Gated on boot-arg `orin-video=1` (default 0 = completely inert, zero regression).
  */
@@ -141,9 +141,9 @@ private:
         }
         /* Enable syncpt channel protection (matches Linux host1x syncpt_hw.c:137, HV+0x1724 = 0x2) */
         orin_video::mmioWrite32(hv.ctx, 0x1724u, 0x2u);
-        /* Allow kernel gather buffer on kDefaultCh and ch3 */
+        /* Allow kernel gather buffer on channels 0..7 */
         uint32_t gbuf = orin_video::mmioRead32(hv.ctx, 0x1710u);
-        orin_video::mmioWrite32(hv.ctx, 0x1710u, gbuf | (1u << kDefaultCh) | (1u << 3u));
+        orin_video::mmioWrite32(hv.ctx, 0x1710u, gbuf | 0xffu);
         IOLog("OrinHost1x: HV tables init done sid_vm0=0x%x cls_vm0=0x%x mmio_vm0=0x%x nvdec_ch_sid=0x%x gbuf=0x%x mlock_en=0x%x prot_en=0x%x\n",
               orin_video::mmioRead32(hv.ctx, 0x1004u),
               orin_video::mmioRead32(hv.ctx, 0x1404u),
@@ -182,9 +182,7 @@ public:
         int actmonRc = tegra_bpmp_clk_enable(&fBpmp.ctx, 1u /* TEGRA234_CLK_ACTMON */);
         IOLog("OrinHost1x: actmon clk_enable rc=%d\n", actmonRc);
 
-        fSmmuReady = orin_video::verifyOrBypassSmmu(TEGRA234_SMMU0_BASE,
-                                                    TEGRA234_SID_HOST1X,
-                                                    "OrinHost1x");
+        fSmmuReady = orin_video::verifyOrBypassSmmuNiso1(TEGRA234_SID_HOST1X, "OrinHost1x");
 
         fCommonMap = orin_video::mapPhysRange(TEGRA234_HOST1X_COMMON_BASE, TEGRA234_HOST1X_COMMON_SIZE);
         fHvMap     = orin_video::mapPhysRange(TEGRA234_HOST1X_HV_BASE, TEGRA234_HOST1X_HV_SIZE);
@@ -295,28 +293,22 @@ public:
                                             commonPre[HOST1X08_COMMON_THOST_INTRSTATUS >> 2]);
                 }
 
-                struct ProbeCfg { const char *name; uint32_t chId; uint32_t sid; uint32_t mode; bool absEnd; };
+                struct ProbeCfg { const char *name; uint32_t chId; uint32_t sid; };
                 const ProbeCfg probes[] = {
-                    { "ch1_s27_nop",  1u, TEGRA234_SID_HOST1X, 0u, false },
-                    { "ch1_s35_nop",  1u, 0x35u,               0u, false }, /* TEGRA234_SID_HOST1X_CTX0 */
-                    { "ch1_s29_nop",  1u, TEGRA234_SID_NVDEC,  0u, false }, /* TEGRA234_SID_NVDEC */
-                    { "ch3_s27_incr", 3u, TEGRA234_SID_HOST1X, 1u, false },
+                    /* Linux drivers/gpu/host1x/hw/channel_hw.c:210: bypass mode writes 0x7f
+                     * (TEGRA234_SID_PASSTHROUGH) to HOST1X08_CHANNEL_SMMU_STREAMID (0x0084). */
+                    { "ch1_s7f_incr", kDefaultCh, TEGRA234_SID_PASSTHROUGH },
+                    { "ch3_s7f_incr", 3u,         TEGRA234_SID_PASSTHROUGH },
                 };
                 for (uint32_t pi = 0u; pi < (sizeof(probes) / sizeof(probes[0])); pi++) {
                     const auto &p = probes[pi];
                     uint32_t thostPre = fCommonRegs ? fCommonRegs[HOST1X08_COMMON_THOST_INTRSTATUS >> 2] : 0u;
                     (void)tegra_host1x_pb_init(&fPb, pbCacheVirt, pbPhys, kPushbufBytes);
-                    if (p.mode == 0u) {
-                        for (uint32_t k = 0u; k < 16u; k++) {
-                            (void)tegra_host1x_pb_push(&fPb, host1x_op_nop());
-                        }
-                    } else {
-                        (void)tegra_host1x_pb_push(&fPb, host1x_op_setclass(TEGRA234_HOST1X_CLASS_HOST1X, 0u, 0u));
-                        (void)tegra_host1x_pb_push(&fPb, host1x_op_nonincr(HOST1X08_UCLASS_INCR_SYNCPT, 1u));
-                        (void)tegra_host1x_pb_push(&fPb, host1x_op_incr_syncpt_val(0u, selfTestSp));
-                        for (uint32_t k = 0u; k < 5u; k++) {
-                            (void)tegra_host1x_pb_push(&fPb, host1x_op_nop());
-                        }
+                    (void)tegra_host1x_pb_push(&fPb, host1x_op_setclass(TEGRA234_HOST1X_CLASS_HOST1X, 0u, 0u));
+                    (void)tegra_host1x_pb_push(&fPb, host1x_op_nonincr(HOST1X08_UCLASS_INCR_SYNCPT, 1u));
+                    (void)tegra_host1x_pb_push(&fPb, host1x_op_incr_syncpt_val(0u, selfTestSp));
+                    for (uint32_t k = 0u; k < 5u; k++) {
+                        (void)tegra_host1x_pb_push(&fPb, host1x_op_nop());
                     }
                     __asm__ volatile("dsb sy" ::: "memory");
                     dcacheCleanInvRange(pbCacheVirt, kPushbufBytes);
@@ -330,7 +322,7 @@ public:
                     orin_video::mmioWrite32(ch.ctx, HOST1X08_CHANNEL_TEARDOWN, 0u);
                     orin_video::mmioWrite32(ch.ctx, HOST1X08_CHANNEL_CMDPROC_STOP, 0u);
 
-                    const uint64_t endVal = p.absEnd ? (pbPhys + kPushbufBytes) : (uint64_t)kPushbufBytes;
+                    const uint64_t endVal = (uint64_t)kPushbufBytes;
                     orin_video::mmioWrite32(ch.ctx, HOST1X08_CHANNEL_SMMU_STREAMID, p.sid);
                     orin_video::mmioWrite32(ch.ctx, HOST1X08_CHANNEL_DMASTART, (uint32_t)(pbPhys & 0xffffffffULL));
                     orin_video::mmioWrite32(ch.ctx, HOST1X08_CHANNEL_DMASTART_HI, (uint32_t)(pbPhys >> 32));
@@ -350,18 +342,7 @@ public:
                     uint32_t spPre = readSyncpt(selfTestSp);
                     fPb.last_put_bytes = 0u;
                     tegra_host1x_cdma_flush(&ch, &fPb);
-                    bool ok = false;
-                    if (p.mode == 0u) {
-                        for (uint32_t w = 0u; w < 1000u; w++) {
-                            if (orin_video::mmioRead32(ch.ctx, HOST1X08_CHANNEL_DMAGET) >= fPb.pos_bytes) {
-                                ok = true;
-                                break;
-                            }
-                            IODelay(50u);
-                        }
-                    } else {
-                        ok = waitSyncpt(selfTestSp, spPre + 1u, 50u);
-                    }
+                    bool ok = waitSyncpt(selfTestSp, spPre + 1u, 50u);
                     uint32_t spAfter = readSyncpt(selfTestSp);
                     uint32_t thostPost = fCommonRegs ? fCommonRegs[HOST1X08_COMMON_THOST_INTRSTATUS >> 2] : 0u;
                     IOLog("OrinHost1x: probe[%s] sid=0x%x start=0x%x:%x end=0x%x:%x getPre=0x%x get=0x%x:%x put=0x%x cf=0x%x rdata=0x%x ch=0x%x cls=0x%x thost=%x/%x/%x sp(%u->%u) ok=%u\n",
@@ -380,19 +361,11 @@ public:
                           orin_video::mmioRead32(ch.ctx, HOST1X08_CHANNEL_CHANNELSTAT),
                           orin_video::mmioRead32(ch.ctx, HOST1X08_CHANNEL_CMDP_CLASS),
                           thostPre, thostMid, thostPost, spPre, spAfter, ok ? 1u : 0u);
-                    if (pi == 0u && fCommonRegs) {
-                        for (uint32_t i = 0u; i < 128u; i++) {
-                            uint32_t v = fCommonRegs[i];
-                            if (v != commonPre[i] || (i >= 24u && v != 0u && (v & 0xffff0000u) != 0xdead0000u)) {
-                                IOLog("OrinHost1x: common[0x%03x] 0x%x->0x%x\n", i * 4u, commonPre[i], v);
-                            }
-                        }
-                    }
                     if (thostPost != 0u && fCommonRegs) {
                         orin_video::mmioWrite32(const_cast<uint32_t *>(fCommonRegs),
                                                 HOST1X08_COMMON_THOST_INTRSTATUS, thostPost);
                     }
-                    if (p.mode == 1u && ok) {
+                    if (ok) {
                         activeCh = p.chId;
                         cdmaOk = true;
                         fCdmaStarted = true;
@@ -403,9 +376,6 @@ public:
                 IOLog("OrinHost1x: cdma_selftest sp=%u before=%u cpu=%u ok=%u activeCh=%u pb_w=[%08x %08x %08x %08x]\n",
                       selfTestSp, spBefore, spCpu, cdmaOk ? 1u : 0u, activeCh,
                       pbCacheVirt[0], pbCacheVirt[1], pbCacheVirt[2], pbCacheVirt[3]);
-                if (!cdmaOk) {
-                    fCdmaStarted = true;
-                }
                 fCdmaHealthy = cdmaOk;
             }
         }
@@ -471,10 +441,9 @@ public:
         return tegra_host1x_syncpt_read(&vm, syncptId);
     }
 
-    /* Late single-shot <4 GiB probe (runs when userspace/WindowServer is already up,
-     * where vm_page free list serves 0x80xxxxxx pages unlike early boot). */
+    /* Late single-shot <4 GiB probe (only runs if early CDMA self-test did not succeed). */
     void runLateLow4gProbeLocked() {
-        if (fLateProbed || !fVmRegs || !fCommonRegs) {
+        if (fCdmaHealthy || fLateProbed || !fVmRegs || !fCommonRegs) {
             return;
         }
         fLateProbed = true;
@@ -505,23 +474,26 @@ public:
                 found = nullptr;
             }
         }
-        /* Read-only SMMU_NISO1 config summary */
-        if (IOMemoryMap *sm = orin_video::mapPhysRange(TEGRA234_SMMU0_BASE, 0x1000u)) {
-            auto *r = reinterpret_cast<volatile uint32_t *>(sm->getVirtualAddress());
-            uint32_t validSlots = 0u;
-            for (uint32_t i = 0u; i < 64u; i++) {
-                uint32_t smr = r[(0x800u + i * 4u) >> 2];
-                if (smr & (1u << 31)) {
-                    validSlots++;
-                    if (validSlots <= 8u) {
-                        IOLog("OrinHost1x: smmu0 slot=%u smr=0x%x s2cr=0x%x\n",
-                              i, smr, r[(0xc00u + i * 4u) >> 2]);
+        /* Read-only dual-instance SMMU_NISO1 (0x08000000 + 0x07000000) config summary */
+        const uint64_t smmuBases[2] = { TEGRA234_SMMU0_BASE, TEGRA234_SMMU0_INST1_BASE };
+        for (uint32_t si = 0u; si < 2u; si++) {
+            if (IOMemoryMap *sm = orin_video::mapPhysRange(smmuBases[si], 0x1000u)) {
+                auto *r = reinterpret_cast<volatile uint32_t *>(sm->getVirtualAddress());
+                uint32_t validSlots = 0u;
+                for (uint32_t i = 0u; i < 64u; i++) {
+                    uint32_t smr = r[(0x800u + i * 4u) >> 2];
+                    if (smr & (1u << 31)) {
+                        validSlots++;
+                        if (validSlots <= 8u) {
+                            IOLog("OrinHost1x: smmu_niso1[%u] slot=%u smr=0x%x s2cr=0x%x\n",
+                                  si, i, smr, r[(0xc00u + i * 4u) >> 2]);
+                        }
                     }
                 }
+                IOLog("OrinHost1x: smmu_niso1[%u]@0x%llx sCR0=0x%x gfsr=0x%x validSmr=%u\n",
+                      si, (unsigned long long)smmuBases[si], r[0x00u >> 2], r[0x48u >> 2], validSlots);
+                sm->release();
             }
-            IOLog("OrinHost1x: smmu0 sCR0=0x%x sCR1=0x%x sCR2=0x%x gfsr=0x%x validSmr=%u\n",
-                  r[0x00u >> 2], r[0x04u >> 2], r[0x08u >> 2], r[0x48u >> 2], validSlots);
-            sm->release();
         }
         const IOOptionBits opts =
             (IOOptionBits)kIODirectionInOut |
@@ -590,7 +562,7 @@ public:
         IODelay(100u);
         orin_video::mmioWrite32(ch.ctx, HOST1X08_CHANNEL_TEARDOWN, 0u);
         orin_video::mmioWrite32(ch.ctx, HOST1X08_CHANNEL_CMDPROC_STOP, 0u);
-        orin_video::mmioWrite32(ch.ctx, HOST1X08_CHANNEL_SMMU_STREAMID, TEGRA234_SID_HOST1X);
+        orin_video::mmioWrite32(ch.ctx, HOST1X08_CHANNEL_SMMU_STREAMID, TEGRA234_SID_PASSTHROUGH);
         orin_video::mmioWrite32(ch.ctx, HOST1X08_CHANNEL_DMASTART, (uint32_t)(pa & 0xffffffffULL));
         orin_video::mmioWrite32(ch.ctx, HOST1X08_CHANNEL_DMASTART_HI, (uint32_t)(pa >> 32));
         orin_video::mmioWrite32(ch.ctx, HOST1X08_CHANNEL_DMAEND, (uint32_t)kPushbufBytes);
@@ -630,6 +602,8 @@ public:
             fPbDesc = found;
             fPbNcMap = kmap;
             fActiveCh = 3u;
+            fCdmaStarted = true;
+            fCdmaHealthy = true;
             return;
         }
         fPb = savedPb;
@@ -648,43 +622,35 @@ public:
                       uint32_t numWords,
                       uint32_t syncptIncrs,
                       uint32_t *outFence) {
-        if (!fCdmaStarted || !fLock || gatherIova == 0ULL || numWords == 0u) {
+        (void)channelId;
+        if (!fLock || gatherIova == 0ULL || numWords == 0u) {
             IOLog("OrinHost1x: submitGather rejected cdma=%u iova=0x%llx words=%u\n",
                   fCdmaStarted ? 1u : 0u, (unsigned long long)gatherIova, numWords);
             return false;
         }
         IOLockLock(fLock);
         runLateLow4gProbeLocked();
+        if (!fCdmaStarted || !fCdmaHealthy) {
+            IOLockUnlock(fLock);
+            IOLog("OrinHost1x: submitGather rejected cdma=%u healthy=%u\n",
+                  fCdmaStarted ? 1u : 0u, fCdmaHealthy ? 1u : 0u);
+            return false;
+        }
         const uint32_t chId = fActiveCh;
         struct TegraMmioOps vm = vmOps();
         struct TegraMmioOps ch = chOpsLocked(chId);
-        orin_video::mmioWrite32(ch.ctx, HOST1X08_CHANNEL_SMMU_STREAMID, TEGRA234_SID_HOST1X);
+        /* Bypass mode uses TEGRA234_SID_PASSTHROUGH (0x7f), matching channel_hw.c:210 */
+        orin_video::mmioWrite32(ch.ctx, HOST1X08_CHANNEL_SMMU_STREAMID, TEGRA234_SID_PASSTHROUGH);
         tegra_host1x_syncpt_assign(&vm, syncptId, chId);
         uint32_t base = tegra_host1x_syncpt_read(&vm, syncptId);
 
-        /* Exact Tegra234 host1x08 sequence from linux-nv-oot/host1x/hw/channel_hw.c:254-289 */
-        /* 1. Acquire MLOCK and enter class with invalid SID 0 */
-        (void)tegra_host1x_pb_push_wide(&fPb,
-            host1x_op_acquire_mlock(classId),
-            host1x_op_setclass(classId, 0u, 0u),
-            host1x_op_setpayload(0u),
-            host1x_op_setstreamid(sidRegByteOff / 4u));
-        /* 2. Ensure engine idle before switching SID (exact channel_hw.c:263) */
-        uint32_t f1 = base + 1u;
-        (void)tegra_host1x_pb_push(&fPb, host1x_op_nonincr(HOST1X08_UCLASS_INCR_SYNCPT, 1u));
-        (void)tegra_host1x_pb_push(&fPb, host1x_op_incr_syncpt_val(4u, syncptId));
-        (void)tegra_host1x_pb_push_wait_syncpt(&fPb, syncptId, f1);
-        /* 3. Switch to real stream ID and gather work */
-        (void)tegra_host1x_pb_push_setclass_sid(&fPb, classId, streamId, sidRegByteOff);
-        uint32_t workFence = f1 + (syncptIncrs ? syncptIncrs : 1u);
-        (void)tegra_host1x_pb_push_gather(&fPb, gatherIova, numWords);
-        /* 4. Ensure engine OP_DONE before releasing MLOCK (exact channel_hw.c:281) */
-        uint32_t f2 = workFence + 1u;
-        (void)tegra_host1x_pb_push(&fPb, host1x_op_nonincr(HOST1X08_UCLASS_INCR_SYNCPT, 1u));
-        (void)tegra_host1x_pb_push(&fPb, host1x_op_incr_syncpt_val(1u, syncptId));
-        (void)tegra_host1x_pb_push_wait_syncpt(&fPb, syncptId, f2);
-        (void)tegra_host1x_pb_push_wide(&fPb, host1x_op_nop(), host1x_op_release_mlock(classId),
-                                        host1x_op_nop(), host1x_op_nop());
+        uint32_t f2 = 0u;
+        if (tegra_host1x_pb_push_job(&fPb, classId, streamId, sidRegByteOff,
+                                     syncptId, base, gatherIova, numWords,
+                                     syncptIncrs, &f2) != 0) {
+            IOLockUnlock(fLock);
+            return false;
+        }
 
         dcacheCleanInvRange(fPb.words, kPushbufBytes);
         tegra_host1x_cdma_flush(&ch, &fPb);
@@ -692,14 +658,15 @@ public:
         if (outFence) {
             *outFence = f2;
         }
+        uint32_t dmaput = orin_video::mmioRead32(ch.ctx, HOST1X08_CHANNEL_DMAPUT);
         IOLockUnlock(fLock);
         IOLog("OrinHost1x: submitted ch=%u cls=0x%x sp=%u base=%u fence=%u gather=0x%llx words=%u dmaput=0x%x\n",
-              chId, classId, syncptId, base, f2, (unsigned long long)gatherIova, numWords,
-              orin_video::mmioRead32(ch.ctx, HOST1X08_CHANNEL_DMAPUT));
+              chId, classId, syncptId, base, f2, (unsigned long long)gatherIova, numWords, dmaput);
         return true;
     }
 
     void dumpChannelState(uint32_t channelId, uint32_t syncptId, uint32_t expected) const {
+        (void)channelId;
         if (!fVmRegs) return;
         struct TegraMmioOps ch = chOpsLocked(fActiveCh);
         IOLog("OrinHost1x: dump ch=%u sp=%u val=%u exp=%u dmaget=0x%x dmaput=0x%x cfstat=0x%x cfrdata=0x%x chstat=0x%x cmdp_cls=0x%x cmdp_off=0x%x\n",
@@ -717,15 +684,23 @@ public:
         if (!fVmRegs) {
             return false;
         }
-        const uint32_t maxPolls = (timeoutMs ? timeoutMs : 500u) * 20u;
-        for (uint32_t i = 0u; i < maxPolls; i++) {
+        /* Fast 200 us short spin before yielding CPU */
+        for (uint32_t i = 0u; i < 20u; i++) {
             uint32_t cur = readSyncpt(syncptId);
             if ((int32_t)(cur - threshold) >= 0) {
                 return true;
             }
-            IODelay(50u);
+            IODelay(10u);
         }
-        return false;
+        const uint32_t maxMs = timeoutMs ? timeoutMs : 500u;
+        for (uint32_t ms = 0u; ms < maxMs; ms++) {
+            uint32_t cur = readSyncpt(syncptId);
+            if ((int32_t)(cur - threshold) >= 0) {
+                return true;
+            }
+            IOSleep(1);
+        }
+        return (int32_t)(readSyncpt(syncptId) - threshold) >= 0;
     }
 };
 
